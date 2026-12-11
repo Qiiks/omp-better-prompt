@@ -18,6 +18,8 @@ import extensionFactory, {
 	writeReplySpill,
 	type SpawnImpl,
 	type TranscriptMessage,
+	handleEditorInput,
+	wrapLines,
 } from "./index";
 import guardFactory, { GUARD_NONCE_ENV, GUARD_ROOT_ENV, guardHelperToolCall } from "./guard";
 
@@ -980,7 +982,9 @@ describe("session model preference and progress overlay", () => {
 			let doneCalls = 0;
 			const opened = Promise.withResolvers<void>();
 			const uiRec = h.ctx.ui as unknown as Record<string, unknown>;
+			let customCalls = 0;
 			uiRec.custom = (factory: unknown, opts: unknown) => {
+				customCalls++;
 				overlayOpt = opts;
 				const f = factory as (
 					ui: unknown,
@@ -988,13 +992,19 @@ describe("session model preference and progress overlay", () => {
 					kb: unknown,
 					done: (v?: unknown) => void,
 				) => Rows;
-				const closed = Promise.withResolvers<unknown>();
-				rows = f({ requestRender: () => {} }, {}, {}, () => {
-					doneCalls++;
-					closed.resolve(undefined);
-				});
-				opened.resolve();
-				return closed.promise;
+				if (customCalls === 1) {
+					const closed = Promise.withResolvers<unknown>();
+					rows = f({ requestRender: () => {} }, {}, {}, () => {
+						doneCalls++;
+						closed.resolve(undefined);
+					});
+					opened.resolve();
+					return closed.promise;
+				}
+				const closed2 = Promise.withResolvers<unknown>();
+				f({ requestRender: () => {} }, {}, {}, (v?: unknown) => closed2.resolve(v));
+				closed2.resolve("edited text");
+				return closed2.promise;
 			};
 			await h.commands.get("better-prompt")?.("do it", h.ctx);
 			const jobPromise = h.runJob();
@@ -1027,5 +1037,105 @@ describe("session model preference and progress overlay", () => {
 		const r = await runner.runHelper({ ...baseOpts, onStderr: (t) => seen.push(t) });
 		expect(r.kind).toBe("completed");
 		expect(seen.join("")).toContain("progress line");
+	});
+});
+
+describe("review editor pure functions", () => {
+	test("wrapLines word-wraps, hard-breaks long words, tracks starts", () => {
+		const w = wrapLines("hello world foo", 5);
+		expect(w.lines.join("")).toBe("hello world foo");
+		expect(w.starts).toEqual([0, 6, 12]);
+		expect(wrapLines("abcdefghij", 4).lines).toEqual(["abcd", "efgh", "ij"]);
+		expect(wrapLines("a\n\nb", 10)).toEqual({ lines: ["a", "", "b"], starts: [0, 2, 3] });
+	});
+	test("handleEditorInput: insert, paste, backspace, moves, submit, discard", () => {
+		const s0 = { text: "abcd\nefgh", cursor: 0 };
+		expect(handleEditorInput(s0, "X", 10).state).toEqual({ text: "Xabcd\nefgh", cursor: 1 });
+		expect(handleEditorInput(s0, "p\nq", 10).state).toEqual({ text: "p\nqabcd\nefgh", cursor: 3 });
+		expect(handleEditorInput({ text: "abc", cursor: 2 }, "\x7f", 10).state).toEqual({ text: "ac", cursor: 1 });
+		expect(handleEditorInput({ text: "abc", cursor: 1 }, "\x1b[3~", 10).state).toEqual({ text: "ac", cursor: 1 });
+		expect(handleEditorInput(s0, "\r", 10).state).toEqual({ text: "\nabcd\nefgh", cursor: 1 });
+		const down = handleEditorInput({ text: s0.text, cursor: 2 }, "\x1b[B", 10);
+		expect(down.state.cursor).toBe(7);
+		const pg = handleEditorInput({ text: s0.text, cursor: 0 }, "\x1b[6~", 10, 1);
+		expect(pg.state.cursor).toBe(5);
+		expect(handleEditorInput(s0, "\x11", 10).action).toBe("submit");
+		expect(handleEditorInput(s0, "\x1b", 10).action).toBe("discard");
+		expect(handleEditorInput(s0, "\x1b[Z", 10).action).toBe("none");
+	});
+});
+
+describe("review editor overlay integration", () => {
+	test("long prompt scrolls with PgDn and submits edited text", async () => {
+		const agentDir = tmpRoot();
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			const longSpawn: SpawnImpl = (_cmd, _args, opts) => {
+				const c = new FakeChild(() => {});
+				let taskText = "";
+				c.stdin.on("data", (d: Buffer) => {
+					taskText += String(d);
+				});
+				c.stdin.on("end", () => {
+					const m = /<improved-prompt-([0-9a-f-]+)>/.exec(taskText);
+					const nonce = m?.[1] ?? "none";
+					c.writeErr(`better-prompt-guard:${opts.env[GUARD_NONCE_ENV]}\n`);
+					const body = Array.from({ length: 30 }, (_, i) => `line-${String(i + 1).padStart(3, "0")} filler`).join("\n");
+					c.writeOut(`<improved-prompt-${nonce}>\n${body}\n</improved-prompt-${nonce}>`);
+					c.finish(0);
+				});
+				return c;
+			};
+			type Rows = { render: (w: number) => string[]; handleInput: (d: string) => boolean };
+			let rows: Rows | undefined;
+			const opened = Promise.withResolvers<void>();
+			const doneRes = Promise.withResolvers<unknown>();
+			const h = makeHarness(async () => "unused-editor-result", longSpawn);
+			const uiRec = h.ctx.ui as unknown as Record<string, unknown>;
+			let customCalls = 0;
+			uiRec.custom = (factory: unknown, _opts: unknown) => {
+				customCalls++;
+				const f = factory as (
+					ui: unknown,
+					theme: unknown,
+					kb: unknown,
+					done: (v?: unknown) => void,
+				) => Rows;
+				if (customCalls === 1) {
+					// progress overlay widget: render once, never done via test
+					f({ requestRender: () => {} }, {}, {}, () => {});
+					return Promise.resolve(undefined);
+				}
+				rows = f(
+					{ requestRender: () => {}, size: () => ({ rows: 14, cols: 60 }) },
+					{},
+					{},
+					(v?: unknown) => doneRes.resolve(v),
+				);
+				opened.resolve();
+				return doneRes.promise;
+			};
+			await h.commands.get("better-prompt")?.("do it", h.ctx);
+			const jobPromise = h.runJob();
+			await opened.promise;
+			const clean = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+			const r1 = clean((rows as Rows).render(60).join("\n"));
+			expect(r1).toContain("line-001");
+			expect(r1).not.toContain("line-030");
+			(rows as Rows).handleInput("\x1b[6~");
+			(rows as Rows).handleInput("\x1b[6~");
+			(rows as Rows).handleInput("\x1b[6~");
+			(rows as Rows).handleInput("\x1b[6~");
+			(rows as Rows).handleInput("\x1b[6~");
+			const r2 = clean((rows as Rows).render(60).join("\n"));
+			expect(r2).toContain("line-030");
+			(rows as Rows).handleInput("Z");
+			(rows as Rows).handleInput("\x11");
+			const ret = await jobPromise;
+			expect(ret).toBe("");
+			expect(h.sent).toHaveLength(1);
+			const sentText = h.sent[0]?.content ?? "";
+			expect(sentText).toContain("line-030");
+			expect(sentText).toContain("Z");
+		});
 	});
 });

@@ -338,6 +338,246 @@ export function parseMarkedPrompt(reply: string, nonce?: string): string {
 	return improved;
 }
 
+// ---------------------------------------------------------------------------
+// Review editor: custom overlay rows editor with a scrolling viewport.
+// The host ctx.ui.editor dialog does not scroll long content to later lines
+// (verified by PTY probe: only the first screenful ever renders), so review
+// uses this editor instead, with the host editor as fallback.
+// ---------------------------------------------------------------------------
+
+export interface EditorState {
+	text: string;
+	cursor: number;
+}
+
+export interface WrappedLines {
+	lines: string[];
+	starts: number[];
+}
+
+export function wrapLines(text: string, width: number): WrappedLines {
+	const w = Math.max(1, width);
+	const lines: string[] = [];
+	const starts: number[] = [];
+	let base = 0;
+	for (const logical of text.split("\n")) {
+		if (logical.length === 0) {
+			lines.push("");
+			starts.push(base);
+		} else {
+			let i = 0;
+			while (i < logical.length) {
+				if (logical.length - i <= w) {
+					lines.push(logical.slice(i));
+					starts.push(base + i);
+					break;
+				}
+				let cut = logical.lastIndexOf(" ", i + w);
+				cut = cut <= i ? i + w : cut + 1;
+				lines.push(logical.slice(i, cut));
+				starts.push(base + i);
+				i = cut;
+			}
+		}
+		base += logical.length + 1;
+	}
+	return { lines, starts };
+}
+
+function cursorVisualRow(wrapped: WrappedLines, cursor: number): number {
+	let row = 0;
+	for (let i = 0; i < wrapped.starts.length; i++) {
+		if ((wrapped.starts[i] as number) <= cursor) row = i;
+		else break;
+	}
+	return row;
+}
+
+export function editorInsert(state: EditorState, insert: string): EditorState {
+	const clean = insert.replace(/\t/g, "    ").replace(/\r\n?/g, "\n");
+	return {
+		text: state.text.slice(0, state.cursor) + clean + state.text.slice(state.cursor),
+		cursor: state.cursor + clean.length,
+	};
+}
+
+export function editorBackspace(state: EditorState): EditorState {
+	if (state.cursor <= 0) return state;
+	return { text: state.text.slice(0, state.cursor - 1) + state.text.slice(state.cursor), cursor: state.cursor - 1 };
+}
+
+export function editorDelete(state: EditorState): EditorState {
+	if (state.cursor >= state.text.length) return state;
+	return { text: state.text.slice(0, state.cursor) + state.text.slice(state.cursor + 1), cursor: state.cursor };
+}
+
+export type EditorMove = "left" | "right" | "up" | "down" | "home" | "end" | "pageUp" | "pageDown";
+
+export function editorMove(state: EditorState, move: EditorMove, width: number, viewportRows = 10): EditorState {
+	const wrapped = wrapLines(state.text, width);
+	const row = cursorVisualRow(wrapped, state.cursor);
+	const col = state.cursor - (wrapped.starts[row] as number);
+	const clampCursor = (r: number, c: number): number => {
+		const rr = Math.max(0, Math.min(wrapped.lines.length - 1, r));
+		const lineLen = (wrapped.lines[rr] as string).length;
+		return Math.min((wrapped.starts[rr] as number) + Math.min(c, lineLen), state.text.length);
+	};
+	switch (move) {
+		case "left":
+			return { ...state, cursor: Math.max(0, state.cursor - 1) };
+		case "right":
+			return { ...state, cursor: Math.min(state.text.length, state.cursor + 1) };
+		case "home":
+			return { ...state, cursor: wrapped.starts[row] as number };
+		case "end":
+			return { ...state, cursor: (wrapped.starts[row] as number) + (wrapped.lines[row] as string).length };
+		case "up":
+			return { ...state, cursor: clampCursor(row - 1, col) };
+		case "down":
+			return { ...state, cursor: clampCursor(row + 1, col) };
+		case "pageUp":
+			return { ...state, cursor: clampCursor(row - viewportRows, col) };
+		case "pageDown":
+			return { ...state, cursor: clampCursor(row + viewportRows, col) };
+	}
+}
+
+export type EditorAction = "edit" | "submit" | "discard" | "none";
+
+const EDITOR_MOVES: Record<string, EditorMove> = {
+	"\x1b[A": "up",
+	"\x1b[B": "down",
+	"\x1b[C": "right",
+	"\x1b[D": "left",
+	"\x1b[H": "home",
+	"\x1b[F": "end",
+	"\x1b[1~": "home",
+	"\x1b[4~": "end",
+	"\x1b[5~": "pageUp",
+	"\x1b[6~": "pageDown",
+};
+
+export function handleEditorInput(
+	state: EditorState,
+	data: string,
+	width: number,
+	viewportRows = 10,
+): { state: EditorState; action: EditorAction } {
+	if (data === "\x1b" || data === "\x03") return { state, action: "discard" };
+	if (data === "\x11" || data === "\x1b[13;5u") return { state, action: "submit" };
+	if (data === "\r" || data === "\n") return { state: editorInsert(state, "\n"), action: "edit" };
+	if (data === "\x7f" || data === "\x08") return { state: editorBackspace(state), action: "edit" };
+	if (data === "\x1b[3~") return { state: editorDelete(state), action: "edit" };
+	const move = EDITOR_MOVES[data];
+	if (move) return { state: editorMove(state, move, width, viewportRows), action: "edit" };
+	if (data.startsWith("\x1b")) return { state, action: "none" };
+	const clean = data.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+	if (clean) return { state: editorInsert(state, clean), action: "edit" };
+	return { state, action: "none" };
+}
+
+const REVIEW_TITLE = "better-prompt — improved prompt (Ctrl+Q/Ctrl+Enter sends, Esc discards)";
+
+async function openReviewEditor(ctx: CtxLike, initial: string): Promise<string | undefined> {
+	const custom = ctx.ui.custom;
+	if (typeof custom !== "function") return ctx.ui.editor(REVIEW_TITLE, initial);
+	try {
+		return (await custom(
+			(ui, theme, _keybindings, done) => {
+				const holder = { current: { text: initial, cursor: 0 } as EditorState };
+				let scrollRow = 0;
+				let manualScroll = false;
+				let lastWidth = 80;
+				const sizeOf = (): { rows: number; cols: number } => {
+					try {
+						const sz = ui.size?.() as { rows?: number; cols?: number; height?: number; width?: number } | undefined;
+						return { rows: sz?.rows ?? sz?.height ?? 24, cols: sz?.cols ?? sz?.width ?? 80 };
+					} catch {
+						return { rows: 24, cols: 80 };
+					}
+				};
+				const viewportFor = (termRows: number) => Math.max(3, Math.min(24, termRows - 6));
+				const fg = (color: string, text: string) => {
+					const th = theme as { fg?: unknown };
+					return typeof th?.fg === "function" ? (th.fg as (c: string, t: string) => string)(color, text) : text;
+				};
+				return {
+					render: (width: number) => {
+						lastWidth = Math.max(10, width);
+						const termRows = sizeOf().rows;
+						const viewport = viewportFor(termRows);
+						const inner = Math.max(10, width - 4);
+						const wrapped = wrapLines(holder.current.text, inner);
+						const crow = cursorVisualRow(wrapped, holder.current.cursor);
+						if (!manualScroll) {
+							if (crow < scrollRow) scrollRow = crow;
+							else if (crow >= scrollRow + viewport) scrollRow = crow - viewport + 1;
+						}
+						scrollRow = Math.max(0, Math.min(scrollRow, Math.max(0, wrapped.lines.length - viewport)));
+						const clip = (s: string) => (s.length > width ? s.slice(0, Math.max(0, width - 1)) : s);
+						const out: string[] = [
+							clip(fg("accent", REVIEW_TITLE)),
+						];
+						for (let r = scrollRow; r < Math.min(wrapped.lines.length, scrollRow + viewport); r++) {
+							const line = wrapped.lines[r] as string;
+							let rendered = line;
+							if (r === crow) {
+								const col = holder.current.cursor - (wrapped.starts[r] as number);
+								rendered = `${line.slice(0, col)}\x1b[7m${line[col] ?? " "}\x1b[0m${line.slice(col + 1)}`;
+							}
+							out.push(clip(`  ${rendered}`));
+						}
+						const last = Math.min(wrapped.lines.length, scrollRow + viewport);
+						out.push(
+							clip(
+								fg(
+									"dim",
+									`lines ${wrapped.lines.length ? scrollRow + 1 : 0}-${last} of ${wrapped.lines.length} · PgUp/PgDn/arrows move · wheel scrolls · Ctrl+Q sends · Esc discards`,
+								),
+							),
+						);
+						return out;
+					},
+					handleInput: (data: string) => {
+						const wheel = /^\x1b\[<(\d+);\d+;\d+[Mm]$/.exec(data);
+						if (wheel) {
+							manualScroll = true;
+							const delta = wheel[1] === "65" ? 3 : -3;
+							const wrapped = wrapLines(holder.current.text, Math.max(10, lastWidth - 4));
+							const viewport = viewportFor(sizeOf().rows);
+							scrollRow = Math.max(
+								0,
+								Math.min(scrollRow + delta, Math.max(0, wrapped.lines.length - viewport)),
+							);
+							ui.requestRender?.();
+							return true;
+						}
+						const viewport = viewportFor(sizeOf().rows);
+						const { state, action } = handleEditorInput(holder.current, data, Math.max(10, lastWidth - 4), viewport);
+						if (action === "discard") {
+							done(undefined);
+							return true;
+						}
+						if (action === "submit") {
+							done(state.text);
+							return true;
+						}
+						if (action === "edit") {
+							holder.current = state;
+							manualScroll = false;
+							ui.requestRender?.();
+						}
+						return true;
+					},
+				};
+			},
+			{ overlay: true },
+		)) as string | undefined;
+	} catch {
+		return ctx.ui.editor(REVIEW_TITLE, initial);
+	}
+}
+
 // Adapted from upstream helper.md (MIT): same instructions, omp tool names.
 export const HELPER_TEXT = `First, without asking me anything, find and read the code, files and docs this touches, so the rewrite rests on them. I want a deeper version of this task/plan request, not a bigger one. Before rewriting it, work out for yourself: (1) what a top professional in this field would do here that I'm not asking for; (2) the rawest material they would start from instead of what has already been digested for me; (3) the specific methods and tools they would use; (4) what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.
 
@@ -1027,10 +1267,7 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 							}
 							progress("awaiting review");
 							closeWidget();
-							const edited = await ctx.ui.editor(
-								"better-prompt — improved prompt (Ctrl+Q/Ctrl+Enter sends, Esc discards)",
-								improved,
-							);
+							const edited = await openReviewEditor(ctx, improved);
 							if (job.signal.aborted) {
 								notify(MSG.cancelled);
 								return "";
