@@ -718,7 +718,7 @@ function makeOkSpawn() {
 	};
 }
 
-function makeHarness(editorResult: () => Promise<string | undefined>) {
+function makeHarness(editorResult: () => Promise<string | undefined>, spawnImpl: SpawnImpl = makeOkSpawn()) {
 	const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
 	const sent: { content: string; opts?: unknown }[] = [];
 	const notices: { text: string; level?: string }[] = [];
@@ -766,7 +766,7 @@ function makeHarness(editorResult: () => Promise<string | undefined>) {
 		},
 	};
 	const factory = extensionFactory as unknown as (p: unknown, d?: unknown) => void;
-	factory(pi, { spawnImpl: makeOkSpawn() });
+	factory(pi, { spawnImpl });
 	return {
 		commands,
 		sent,
@@ -910,6 +910,43 @@ describe("job lifecycle", () => {
 			h.setCancelResult(false);
 			await h.commands.get("better-prompt-cancel")?.("", h.ctx);
 			expect(h.notices.some((n) => n.text.includes("no run is active"))).toBe(true);
+		});
+	});
+});
+
+describe("format retry", () => {
+	test("commentary-only first reply retries once and then sends", async () => {
+		const agentDir = tmpRoot();
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			let spawnCount = 0;
+			const seqSpawn: SpawnImpl = (_cmd, _args, opts) => {
+				spawnCount++;
+				const first = spawnCount === 1;
+				const c = new FakeChild(() => {});
+				let taskText = "";
+				c.stdin.on("data", (d: Buffer) => {
+					taskText += String(d);
+				});
+				c.stdin.on("end", () => {
+					c.writeErr(`better-prompt-guard:${opts.env[GUARD_NONCE_ENV]}\n`);
+					if (first) {
+						c.writeOut("Verified things. Checking the next thing.");
+					} else {
+						const m = /<improved-prompt-([0-9a-f-]+)>/.exec(taskText);
+						const nonce = m?.[1] ?? "none";
+						expect(taskText).toContain("## Correction");
+						c.writeOut(`<improved-prompt-${nonce}>\nsecond attempt text\n</improved-prompt-${nonce}>`);
+					}
+					c.finish(0);
+				});
+				return c;
+			};
+			const h = makeHarness(async () => "final edited", seqSpawn);
+			await h.commands.get("better-prompt")?.("do it", h.ctx);
+			const ret = await h.runJob();
+			expect(ret).toBe("");
+			expect(spawnCount).toBe(2);
+			expect(h.sent).toEqual([{ content: "final edited", opts: undefined }]);
 		});
 	});
 });

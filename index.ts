@@ -863,56 +863,71 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 							}
 							const nonce = randomNonce();
 							const guardNonce = randomUUID();
-							const task = buildHelperTask(HELPER_TEXT, promptText, transcript, nonce);
-							job.reportProgress("helper running…");
 							let root = ctx.cwd;
 							try {
 								root = realpathSync(ctx.cwd);
 							} catch {
 								// keep lexical cwd; guard realpaths per path anyway
 							}
-							const outcome = await runner.runHelper({
-								task,
-								cwd: ctx.cwd,
-								root,
-								modelSpec: finalModelSpec,
-								thinkingLevel: config.variant,
-								timeoutMinutes: config.timeoutMinutes,
-								signal: job.signal,
-								guardNonce,
-								guardPath,
-							});
-							if (outcome.kind === "timeout") {
-								notify(timeoutFailure(config.timeoutMinutes), "error");
-								return "";
+							let improved: string | undefined;
+							let lastStdout = "";
+							let lastStderr = "";
+							for (let attempt = 0; attempt < 2 && improved === undefined; attempt++) {
+								const baseTask = buildHelperTask(HELPER_TEXT, promptText, transcript, nonce);
+								const task =
+									attempt === 0
+										? baseTask
+										: `${baseTask}\n\n## Correction\n\nYour previous reply contained no <improved-prompt-${nonce}> block. Reply again, and this time output only the rewritten prompt between the exact two marker lines from the Return section, with nothing before or after them.`;
+								job.reportProgress(attempt === 0 ? "helper running…" : "helper retrying…");
+								const outcome = await runner.runHelper({
+									task,
+									cwd: ctx.cwd,
+									root,
+									modelSpec: finalModelSpec,
+									thinkingLevel: config.variant,
+									timeoutMinutes: config.timeoutMinutes,
+									signal: job.signal,
+									guardNonce,
+									guardPath,
+								});
+								if (outcome.kind === "timeout") {
+									notify(timeoutFailure(config.timeoutMinutes), "error");
+									return "";
+								}
+								if (outcome.kind === "cancelled") {
+									notify(MSG.cancelled);
+									return "";
+								}
+								if (outcome.kind === "guard-missing") {
+									notify(MSG.guardMissing, "error");
+									return "";
+								}
+								if (outcome.kind === "nonzero") {
+									notify(helperFailure(`the helper exited nonzero: ${outcome.message}`), "error");
+									return "";
+								}
+								if (outcome.kind === "spawn-error") {
+									notify(helperFailure(`the helper could not be started: ${outcome.message}`), "error");
+									return "";
+								}
+								if (!outcome.stdout.trim()) {
+									notify(MSG.emptyReply, "error");
+									return "";
+								}
+								lastStdout = outcome.stdout;
+								lastStderr = outcome.stderr;
+								try {
+									improved = parseMarkedPrompt(outcome.stdout, nonce);
+								} catch {
+									// fall through: retry once with the correction, then spill
+								}
 							}
-							if (outcome.kind === "cancelled") {
-								notify(MSG.cancelled);
-								return "";
-							}
-							if (outcome.kind === "guard-missing") {
-								notify(MSG.guardMissing, "error");
-								return "";
-							}
-							if (outcome.kind === "nonzero") {
-								notify(helperFailure(`the helper exited nonzero: ${outcome.message}`), "error");
-								return "";
-							}
-							if (outcome.kind === "spawn-error") {
-								notify(helperFailure(`the helper could not be started: ${outcome.message}`), "error");
-								return "";
-							}
-							if (!outcome.stdout.trim()) {
-								notify(MSG.emptyReply, "error");
-								return "";
-							}
-							let improved: string;
-							try {
-								improved = parseMarkedPrompt(outcome.stdout, nonce);
-							} catch {
+							if (improved === undefined) {
 								let pathNote = "";
 								try {
-									pathNote = await writeReplySpill(outcome.stdout);
+									pathNote = await writeReplySpill(
+										`${lastStdout}\n\n--- stderr (helper diagnostics) ---\n${lastStderr.slice(-8000)}`,
+									);
 								} catch {
 									pathNote = "";
 								}
