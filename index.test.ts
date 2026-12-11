@@ -68,21 +68,21 @@ function user(text: string, extra: Record<string, unknown> = {}): TranscriptMess
 }
 
 describe("buildTranscript", () => {
-	test("keeps newest messages within 24k and preserves order", () => {
+	test("keeps newest messages within cap and preserves order", () => {
 		const msgs = [user("old one"), user("x".repeat(100)), user("newest")];
 		const out = buildTranscript(msgs);
 		expect(out.indexOf("old one")).toBeLessThan(out.indexOf("newest"));
-		expect(out.length).toBeLessThanOrEqual(24_000);
+		expect(out.length).toBeLessThanOrEqual(120_000);
 	});
 	test("single oversized newest message is clipped to budget", () => {
-		const out = buildTranscript([user("y".repeat(50_000))]);
-		expect(out.length).toBeLessThanOrEqual(24_000);
+		const out = buildTranscript([user("y".repeat(200_000))]);
+		expect(out.length).toBeLessThanOrEqual(120_000);
 		expect(out.endsWith("…")).toBe(true);
 	});
-	test("per-message clip at 4k", () => {
-		const out = buildTranscript([user("a".repeat(5_000)), user("tail")]);
-		expect(out).toContain(`${"a".repeat(4_000)}…`);
-		expect(out).not.toContain("a".repeat(4_001));
+	test("per-message clip at 8k", () => {
+		const out = buildTranscript([user("a".repeat(9_000)), user("tail")]);
+		expect(out).toContain(`${"a".repeat(8_000)}…`);
+		expect(out).not.toContain("a".repeat(8_001));
 	});
 	test("headers per role and compaction", () => {
 		const out = buildTranscript([
@@ -403,15 +403,15 @@ describe("helperConfigPath / loadHelperConfig", () => {
 
 describe("transcript and normalizer extras", () => {
 	test("cap break drops oldest and marks omission", () => {
-		const msgs: TranscriptMessage[] = Array.from({ length: 8 }, (_, i) => ({
+		const msgs: TranscriptMessage[] = Array.from({ length: 30 }, (_, i) => ({
 			role: "user" as const,
 			text: `msg${i}-` + "x".repeat(5000),
 		}));
 		const out = buildTranscript(msgs);
 		expect(out).toContain("[earlier conversation omitted: transcript cap reached]");
 		expect(out).not.toContain("msg0-");
-		expect(out).toContain("msg7-");
-		expect(out.indexOf("msg6-")).toBeLessThan(out.indexOf("msg7-"));
+		expect(out).toContain("msg29-");
+		expect(out.indexOf("msg28-")).toBeLessThan(out.indexOf("msg29-"));
 	});
 	test("branch_summary, string content, user file blocks, 12-file cap", () => {
 		const out = normalizeBranchEntries([

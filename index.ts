@@ -159,8 +159,8 @@ export interface TranscriptMessage {
 	readonly files?: readonly string[];
 }
 
-const TRANSCRIPT_MAX_CHARS = 24_000;
-const MESSAGE_MAX_CHARS = 4_000;
+const TRANSCRIPT_MAX_CHARS = 120_000;
+const MESSAGE_MAX_CHARS = 8_000;
 const FILES_LINE_MAX_CHARS = 400;
 const FILES_PER_MESSAGE = 12;
 
