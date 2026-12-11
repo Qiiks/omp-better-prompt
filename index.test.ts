@@ -950,3 +950,82 @@ describe("format retry", () => {
 		});
 	});
 });
+
+describe("session model preference and progress overlay", () => {
+	test("ctx.model wins over models.current() for the helper --model flag", async () => {
+		const agentDir = tmpRoot();
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			let seenArgs: string[] = [];
+			const ok = makeOkSpawn();
+			const capturing: SpawnImpl = (cmd, args, opts) => {
+				seenArgs = args;
+				return ok(cmd, args, opts);
+			};
+			const h = makeHarness(async () => "edited", capturing);
+			const rec = h.ctx as unknown as Record<string, unknown>;
+			rec.model = { provider: "session-p", id: "session-m" };
+			await h.commands.get("better-prompt")?.("do it", h.ctx);
+			await h.runJob();
+			const modelIdx = seenArgs.indexOf("--model");
+			expect(seenArgs[modelIdx + 1]).toBe("session-p/session-m");
+		});
+	});
+	test("overlay opens with status, Esc closes view once, run still sends", async () => {
+		const agentDir = tmpRoot();
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			const h = makeHarness(async () => "edited text");
+			type Rows = { render: (w: number) => string[]; handleInput: (d: string) => boolean };
+			let rows: Rows | undefined;
+			let overlayOpt: unknown;
+			let doneCalls = 0;
+			const opened = Promise.withResolvers<void>();
+			const uiRec = h.ctx.ui as unknown as Record<string, unknown>;
+			uiRec.custom = (factory: unknown, opts: unknown) => {
+				overlayOpt = opts;
+				const f = factory as (
+					ui: unknown,
+					theme: unknown,
+					kb: unknown,
+					done: (v?: unknown) => void,
+				) => Rows;
+				const closed = Promise.withResolvers<unknown>();
+				rows = f({ requestRender: () => {} }, {}, {}, () => {
+					doneCalls++;
+					closed.resolve(undefined);
+				});
+				opened.resolve();
+				return closed.promise;
+			};
+			await h.commands.get("better-prompt")?.("do it", h.ctx);
+			const jobPromise = h.runJob();
+			// wait until the job has opened the overlay (factory invoked)
+			await opened.promise;
+			expect(overlayOpt).toEqual({ overlay: true });
+			expect(rows).toBeDefined();
+			const rendered = (rows as Rows).render(90).join("\n");
+			expect(rendered).toContain("better-prompt");
+			expect(rendered).toContain("helper running");
+			expect(rendered).toContain("p/m");
+			(rows as Rows).handleInput("\x1b");
+			expect(doneCalls).toBe(1);
+			const ret = await jobPromise;
+			expect(ret).toBe("");
+			expect(doneCalls).toBe(1);
+			expect(h.sent).toEqual([{ content: "edited text", opts: undefined }]);
+		});
+	});
+	test("runner onStderr receives helper stderr chunks", async () => {
+		const seen: string[] = [];
+		const runner = createHelperRunner(
+			() =>
+				new FakeChild((c) => {
+					c.writeErr("better-prompt-guard:NONCE\nprogress line\n");
+					c.writeOut("OK");
+					c.finish(0);
+				}),
+		);
+		const r = await runner.runHelper({ ...baseOpts, onStderr: (t) => seen.push(t) });
+		expect(r.kind).toBe("completed");
+		expect(seen.join("")).toContain("progress line");
+	});
+});

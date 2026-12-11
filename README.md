@@ -6,7 +6,9 @@
 /better-prompt make the error messages clearer
 ```
 
-The helper runs read-only in a background subprocess (`omp -p`) on the current session model, in the same directory. It gets `read`, `glob`, `grep` and `find` only, reads the project, and opens the rewritten prompt in the editor for review. Ctrl+Q/Ctrl+Enter sends, Esc discards. Bare `/better-prompt` deepens the task already in progress in the conversation.
+The helper runs read-only in a background subprocess (`omp -p`) on the session's active model (`ctx.model`, the model `/model` currently selects; config overrides it), in the same directory. It gets `read`, `glob`, `grep` and `find` only, reads the project, and opens the rewritten prompt in the editor for review. Ctrl+Q/Ctrl+Enter sends, Esc discards. Bare `/better-prompt` deepens the task already in progress in the conversation.
+
+While the helper runs, a `/btw`-style overlay window shows live progress: status, elapsed time, the helper model, and its stderr tail. Esc/q closes only that view — the run continues in the background and the review editor opens when the rewrite is ready.
 
 `/better-prompt-cancel` stops a running helper. It cannot dismiss an open review editor (focus belongs to the editor) — Esc is the review-dismissal path.
 
@@ -37,7 +39,7 @@ Invalid JSON, unknown keys, or bad values refuse the run before the helper start
 1. `/better-prompt` gates cheaply in the handler (UI present, no active run, agent idle, something to deepen), then registers a background job — handlers have a 30s budget and helper runs take minutes.
 2. The job builds a nonce-fenced task: helper instructions + capped conversation transcript (24k chars, newest first) + your prompt, delivered on the helper subprocess's stdin.
 3. The helper subprocess (`omp -p --no-session --no-extensions --tools read,glob,grep,find` plus the shipped `guard.ts` via `--extension`) replaces its system prompt, restricts itself to the four read tools, and attests loading on stderr. The guard refuses out-of-root paths (realpath containment, symlink-safe), URL-scheme/`~`/archive inputs, hidden grep paths, and secret files (`.env*` except `.env.example`, credential basenames, key material, `.git/**/config`). A missing attestation handshake fails the run closed.
-4. The reply must contain exactly one nonce-tagged `<improved-prompt-…>` block. The rewrite opens in the editor; only reviewed text is sent (immediately when idle, as a follow-up when the agent became busy meanwhile).
+4. The reply must contain exactly one nonce-tagged `<improved-prompt-…>` block (a reply without one is retried once with a correction). The rewrite opens in the editor; only reviewed text is sent (immediately when idle, as a follow-up when the agent became busy meanwhile).
 
 The child environment is allowlisted (PATH/HOME, proxy vars, `PI_*`/`OMP_AUTH_BROKER_*`, provider credential variables, plus guard env) because helper inputs are untrusted text.
 

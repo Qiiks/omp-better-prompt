@@ -423,6 +423,7 @@ export interface HelperRunOptions {
 	readonly signal?: AbortSignal;
 	readonly guardNonce: string;
 	readonly guardPath?: string;
+	readonly onStderr?: (text: string) => void;
 }
 
 export type HelperRunResult =
@@ -573,6 +574,7 @@ export function createHelperRunner(spawnImpl: SpawnImpl = defaultSpawnImpl) {
 		});
 		child.stderr.on("data", (chunk) => {
 			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			opts.onStderr?.(buf.toString("utf8"));
 			errBytes += buf.length;
 			if (errBytes > MAX_STDERR_BYTES) {
 				if (!overflow) {
@@ -684,6 +686,15 @@ function modelNotFoundFailure(modelSpec: string): string {
 interface UiLike {
 	notify(text: string, level?: string): void;
 	editor(title: string, initial?: string): Promise<string | undefined>;
+	custom?: (
+		factory: (
+			ui: { requestRender?: () => void },
+			theme: unknown,
+			keybindings: unknown,
+			done: (value?: unknown) => void,
+		) => unknown,
+		opts?: { overlay?: boolean },
+	) => Promise<unknown>;
 }
 interface SessionManagerLike {
 	getBranch(): unknown[];
@@ -703,6 +714,7 @@ interface CtxLike {
 	hasUI: boolean;
 	cwd: string;
 	isIdle?: () => boolean;
+	model?: unknown;
 	models?: ModelsLike;
 	sessionManager: SessionManagerLike;
 	startAsyncJob?: (
@@ -838,7 +850,7 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 				}
 			} else {
 				try {
-					modelSpec = modelSpecOf(ctx.models?.current());
+					modelSpec = modelSpecOf(ctx.model) ?? modelSpecOf(ctx.models?.current());
 				} catch {
 					modelSpec = undefined;
 				}
@@ -855,6 +867,7 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 				jobId = ctx.startAsyncJob(
 					"better-prompt",
 					async (job) => {
+						let closeWidget: () => void = () => {};
 						try {
 							const transcript = buildTranscript(normalizeBranchEntries(ctx.sessionManager.getBranch()));
 							if (!promptText && !transcript) {
@@ -869,6 +882,72 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 							} catch {
 								// keep lexical cwd; guard realpaths per path anyway
 							}
+							// Live progress overlay (like /btw): helper status + stderr tail.
+							// Esc/q only hides it; the run continues and the review editor
+							// opens when the rewrite is ready.
+							const widgetStartedAt = Date.now();
+							let widgetStatus = "helper running…";
+							const widgetTail: string[] = [];
+							let widgetDone: (() => void) | undefined;
+							let widgetUi: { requestRender?: () => void } | undefined;
+							let widgetClosed = false;
+							let widgetCloseRequested = false;
+							const widgetTick = setInterval(() => {
+								widgetUi?.requestRender?.();
+							}, 500);
+							(widgetTick as { unref?: () => void }).unref?.();
+							closeWidget = () => {
+								clearInterval(widgetTick);
+								if (widgetDone) {
+									if (!widgetClosed) {
+										widgetClosed = true;
+										widgetDone();
+									}
+								} else {
+									widgetCloseRequested = true;
+								}
+							};
+							const progress = (text: string) => {
+								widgetStatus = text;
+								job.reportProgress(text);
+								widgetUi?.requestRender?.();
+							};
+							try {
+								void ctx.ui.custom?.(
+									(ui, theme, _keybindings, done) => {
+										widgetUi = ui;
+										widgetDone = () => done(undefined);
+										if (widgetCloseRequested) widgetDone();
+										const fg = (color: string, text: string) => {
+											const th = theme as { fg?: unknown };
+											return typeof th?.fg === "function"
+												? (th.fg as (c: string, t: string) => string)(color, text)
+												: text;
+										};
+										return {
+											render: (width: number) => {
+												const elapsed = Math.floor((Date.now() - widgetStartedAt) / 1000);
+												const mm = Math.floor(elapsed / 60);
+												const ss = String(elapsed % 60).padStart(2, "0");
+												const clip = (s: string) => (s.length > width ? s.slice(0, Math.max(0, width - 1)) : s);
+												return [
+													clip(fg("accent", "⬢ better-prompt — deepening your prompt")),
+													clip(`${widgetStatus} (${mm}:${ss}) · ${finalModelSpec}`),
+													...widgetTail.slice(-6).map((l) => clip(fg("dim", l))),
+													clip("Esc/q closes this view — the run continues; the review editor opens when ready."),
+												];
+											},
+											handleInput: (data: string) => {
+												if (data === "\x1b" || data === "q") closeWidget();
+												return true;
+											},
+										};
+									},
+									{ overlay: true },
+								)?.catch(() => {});
+							} catch {
+								// Overlay unavailable here: the job proceeds without it.
+							}
 							let improved: string | undefined;
 							let lastStdout = "";
 							let lastStderr = "";
@@ -878,7 +957,7 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 									attempt === 0
 										? baseTask
 										: `${baseTask}\n\n## Correction\n\nYour previous reply contained no <improved-prompt-${nonce}> block. Reply again, and this time output only the rewritten prompt between the exact two marker lines from the Return section, with nothing before or after them.`;
-								job.reportProgress(attempt === 0 ? "helper running…" : "helper retrying…");
+								progress(attempt === 0 ? "helper running…" : "helper retrying…");
 								const outcome = await runner.runHelper({
 									task,
 									cwd: ctx.cwd,
@@ -889,6 +968,14 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 									signal: job.signal,
 									guardNonce,
 									guardPath,
+									onStderr: (text) => {
+										for (const raw of text.split("\n")) {
+											const line = raw.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim();
+											if (line) widgetTail.push(line);
+										}
+										if (widgetTail.length > 40) widgetTail.splice(0, widgetTail.length - 40);
+										widgetUi?.requestRender?.();
+									},
 								});
 								if (outcome.kind === "timeout") {
 									notify(timeoutFailure(config.timeoutMinutes), "error");
@@ -938,7 +1025,8 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 								notify(MSG.cancelled);
 								return "";
 							}
-							job.reportProgress("awaiting review");
+							progress("awaiting review");
+							closeWidget();
 							const edited = await ctx.ui.editor(
 								"better-prompt — improved prompt (Ctrl+Q/Ctrl+Enter sends, Esc discards)",
 								improved,
@@ -967,6 +1055,7 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 							notify(helperFailure(failureMessage(error)), "error");
 							return "";
 						} finally {
+							closeWidget();
 							busy.delete(sessionId);
 						}
 					},
