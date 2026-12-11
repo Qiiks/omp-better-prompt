@@ -1,0 +1,55 @@
+# omp-better-prompt
+
+`/better-prompt` deepens a prompt with facts from your real repo, then sends it after you review it.
+
+```
+/better-prompt make the error messages clearer
+```
+
+The helper runs read-only in a background subprocess (`omp -p`) on the current session model, in the same directory. It gets `read`, `glob`, `grep` and `find` only, reads the project, and opens the rewritten prompt in the editor for review. Ctrl+Q/Ctrl+Enter sends, Esc discards. Bare `/better-prompt` deepens the task already in progress in the conversation.
+
+`/better-prompt-cancel` stops a running helper. It cannot dismiss an open review editor (focus belongs to the editor) — Esc is the review-dismissal path.
+
+## Install
+
+Drop-in: this directory already lives at `~/.omp/agent/extensions/omp-better-prompt/`. Restart `omp` (or start a new session) and the commands register — no build step, no dependencies. To load it elsewhere, add the directory to the `extensions` list in `~/.omp/agent/config.yml`, or launch with `omp --extension ~/.omp/agent/extensions/omp-better-prompt/index.ts`.
+
+## Configuration
+
+Optional `better-prompt-config.json` in the omp agent dir (`$PI_CODING_AGENT_DIR`, else `~/.omp/agent/`; re-read on every run):
+
+```json
+{
+	"model": "providerID/modelID",
+	"variant": "high",
+	"timeout": 30
+}
+```
+
+- `model`: helper model instead of the current session model (validated against the session's model registry).
+- `variant`: omp thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) passed as `--thinking`.
+- `timeout`: minutes, `1`–`1440`, default `20`. Enforced parent-side and by the child's own `--max-time`.
+
+Invalid JSON, unknown keys, or bad values refuse the run before the helper starts, naming the offending key.
+
+## How it works
+
+1. `/better-prompt` gates cheaply in the handler (UI present, no active run, agent idle, something to deepen), then registers a background job — handlers have a 30s budget and helper runs take minutes.
+2. The job builds a nonce-fenced task: helper instructions + capped conversation transcript (24k chars, newest first) + your prompt, delivered on the helper subprocess's stdin.
+3. The helper subprocess (`omp -p --no-session --no-extensions --tools read,glob,grep,find` plus the shipped `guard.ts` via `--extension`) replaces its system prompt, restricts itself to the four read tools, and attests loading on stderr. The guard refuses out-of-root paths (realpath containment, symlink-safe), URL-scheme/`~`/archive inputs, hidden grep paths, and secret files (`.env*` except `.env.example`, credential basenames, key material, `.git/**/config`). A missing attestation handshake fails the run closed.
+4. The reply must contain exactly one nonce-tagged `<improved-prompt-…>` block. The rewrite opens in the editor; only reviewed text is sent (immediately when idle, as a follow-up when the agent became busy meanwhile).
+
+The child environment is allowlisted (PATH/HOME, proxy vars, `PI_*`/`OMP_AUTH_BROKER_*`, provider credential variables, plus guard env) because helper inputs are untrusted text.
+
+## Limitations
+
+- TUI (and RPC clients with editor support) only. Print/JSON/no-UI invocations print the refusal to stderr and start nothing; under ACP the notice may only reach a debug log.
+- No run-store: closing the session mid-run loses the result. The orphan child is bounded by its own `--max-time`.
+- A parse-failed reply is saved to a `0600` file in the OS temp dir (path shown in the notice) — delete it yourself; it is never auto-deleted.
+- The helper is a fresh subprocess, not a fork: it does not reuse your prompt cache, and it costs a cold `omp` start plus a full model turn per run.
+- Config path follows `$PI_CODING_AGENT_DIR` / `$PI_CONFIG_DIR`, else `~/.omp/agent`; named profiles use their own agent dir and are not auto-detected.
+- Project-local settings/instruction files in the helper's cwd are measured by canary probes (system prompt is replaced by the guard); see the plan's Risks section for the residual surface.
+
+## Attribution
+
+Port of [tontide1/better-prompt](https://github.com/tontide1/better-prompt) (MIT), itself adapted from [pi-better](https://github.com/nicobailon/pi-better). Protocol, transcript caps, config validation and failure-message wording follow upstream; host mechanics are omp-native.

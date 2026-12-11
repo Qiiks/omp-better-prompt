@@ -1,0 +1,16 @@
+{
+  "name": "omp-better-prompt",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "/better-prompt deepens a prompt with facts from the real repo via a read-only helper subprocess (guarded by guard.ts), then sends the rewrite only after review in the editor. Port of tontide1/better-prompt (OpenCode) to omp.",
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "omp": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
