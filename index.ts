@@ -891,7 +891,7 @@ const MSG = {
 	emptyReply: "better-prompt failed: the helper finished without replying; the run was stopped, no result was stored and nothing was sent; retry /better-prompt, or switch the helper model.",
 	guardMissing: "better-prompt failed: the helper's read-only guard did not load; the run was stopped and nothing was sent; cause: the guard attestation handshake was missing, so the subprocess flag combination may have changed; report this with your omp version.",
 	jobUnavailable: "better-prompt failed: background jobs are unavailable in this session; the run was not started; run /better-prompt in an interactive TUI session.",
-	noModel: "better-prompt failed: no helper model is available; the run was not started; set a model with /model, or configure \"model\" in better-prompt-config.json.",
+	noModel: "better-prompt failed: no helper model is available; the run was not started; assign the Prompter role in /models, set \"model\" in better-prompt-config.json, or switch the session model with /model.",
 	starting: "better-prompt: a run is starting in this session; try /better-prompt-cancel again in a moment.",
 } as const;
 
@@ -1003,6 +1003,38 @@ function modelSpecOf(model: unknown): string | undefined {
 		: undefined;
 }
 
+export const PROMPTER_ROLE_ALIAS = "@prompter";
+
+/**
+ * Helper model resolution order: explicit config model → Prompter role
+ * (`@prompter` via ctx.models.resolve) → session active model → default.
+ */
+export function resolveHelperModelSpec(
+	ctx: { model?: unknown; models?: ModelsLike },
+	config: HelperConfig,
+): string | undefined {
+	const tryResolve = (spec: string): string | undefined => {
+		if (typeof ctx.models?.resolve !== "function") return undefined;
+		try {
+			return modelSpecOf(ctx.models.resolve(spec));
+		} catch {
+			return undefined;
+		}
+	};
+	if (config.model) {
+		const spec = `${config.model.providerID}/${config.model.id}`;
+		if (typeof ctx.models?.resolve !== "function") return spec;
+		return tryResolve(spec);
+	}
+	const roleSpec = tryResolve(PROMPTER_ROLE_ALIAS);
+	if (roleSpec) return roleSpec;
+	try {
+		return modelSpecOf(ctx.model) ?? modelSpecOf(ctx.models?.current());
+	} catch {
+		return undefined;
+	}
+}
+
 export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 	const runner = createHelperRunner(deps?.spawnImpl);
 	const busy = new Map<string, string | null>();
@@ -1071,33 +1103,15 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 				notify(configFailure(error), "error");
 				return;
 			}
-			let modelSpec: string | undefined;
-			if (config.model) {
-				modelSpec = `${config.model.providerID}/${config.model.id}`;
-				if (typeof ctx.models?.resolve === "function") {
-					let resolved: unknown;
-					try {
-						resolved = ctx.models.resolve(modelSpec);
-					} catch {
-						resolved = undefined;
-					}
-					const resolvedSpec = modelSpecOf(resolved);
-					if (!resolvedSpec) {
-						notify(modelNotFoundFailure(modelSpec), "error");
-						return;
-					}
-					modelSpec = resolvedSpec;
-				}
-			} else {
-				try {
-					modelSpec = modelSpecOf(ctx.model) ?? modelSpecOf(ctx.models?.current());
-				} catch {
-					modelSpec = undefined;
-				}
-				if (!modelSpec) {
-					notify(MSG.noModel, "error");
-					return;
-				}
+			const modelSpec = resolveHelperModelSpec(ctx, config);
+			if (!modelSpec) {
+				notify(
+					config.model
+						? modelNotFoundFailure(`${config.model.providerID}/${config.model.id}`)
+						: MSG.noModel,
+					"error",
+				);
+				return;
 			}
 			const finalModelSpec = modelSpec;
 			busy.set(sessionId, null);

@@ -15,6 +15,7 @@ import extensionFactory, {
 	ParseError,
 	parseHelperConfig,
 	parseMarkedPrompt,
+	resolveHelperModelSpec,
 	writeReplySpill,
 	type SpawnImpl,
 	type TranscriptMessage,
@@ -750,7 +751,8 @@ function makeHarness(editorResult: () => Promise<string | undefined>, spawnImpl:
 		},
 		models: {
 			current: () => ({ provider: "p", id: "m" }),
-			resolve: (_s: string) => ({ provider: "p", id: "m" }),
+			resolve: (s: string) =>
+				s === "@prompter" ? { provider: "role-p", id: "role-m" } : { provider: "p", id: "m" },
 		},
 		sessionManager: {
 			getSessionId: () => "sess1",
@@ -954,7 +956,7 @@ describe("format retry", () => {
 });
 
 describe("session model preference and progress overlay", () => {
-	test("ctx.model wins over models.current() for the helper --model flag", async () => {
+	test("Prompter role wins over ctx.model and models.current() for the helper --model flag", async () => {
 		const agentDir = tmpRoot();
 		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
 			let seenArgs: string[] = [];
@@ -969,7 +971,7 @@ describe("session model preference and progress overlay", () => {
 			await h.commands.get("better-prompt")?.("do it", h.ctx);
 			await h.runJob();
 			const modelIdx = seenArgs.indexOf("--model");
-			expect(seenArgs[modelIdx + 1]).toBe("session-p/session-m");
+			expect(seenArgs[modelIdx + 1]).toBe("role-p/role-m");
 		});
 	});
 	test("overlay opens with status, Esc closes view once, run still sends", async () => {
@@ -1015,7 +1017,7 @@ describe("session model preference and progress overlay", () => {
 			const rendered = (rows as Rows).render(90).join("\n");
 			expect(rendered).toContain("better-prompt");
 			expect(rendered).toContain("helper running");
-			expect(rendered).toContain("p/m");
+			expect(rendered).toContain("role-p/role-m");
 			(rows as Rows).handleInput("\x1b");
 			expect(doneCalls).toBe(1);
 			const ret = await jobPromise;
@@ -1136,6 +1138,68 @@ describe("review editor overlay integration", () => {
 			const sentText = h.sent[0]?.content ?? "";
 			expect(sentText).toContain("line-030");
 			expect(sentText).toContain("Z");
+		});
+	});
+});
+
+describe("resolveHelperModelSpec", () => {
+	const cfg = { timeoutMinutes: 20 };
+	test("config model wins and is validated through resolve", () => {
+		const ctx = {
+			model: { provider: "sess", id: "s1" },
+			models: {
+				current: () => ({ provider: "def", id: "d1" }),
+				resolve: (s: string) => (s === "cfg/c1" ? { provider: "cfg", id: "c1" } : { provider: "role", id: "r1" }),
+			},
+		};
+		expect(resolveHelperModelSpec(ctx, { ...cfg, model: { providerID: "cfg", id: "c1" } })).toBe("cfg/c1");
+	});
+	test("config model not found yields undefined", () => {
+		const ctx = { models: { current: () => ({ provider: "def", id: "d1" }), resolve: () => undefined } };
+		expect(resolveHelperModelSpec(ctx, { ...cfg, model: { providerID: "cfg", id: "gone" } })).toBeUndefined();
+	});
+	test("Prompter role wins over session and default models", () => {
+		const ctx = {
+			model: { provider: "sess", id: "s1" },
+			models: {
+				current: () => ({ provider: "def", id: "d1" }),
+				resolve: (s: string) => (s === "@prompter" ? { provider: "role", id: "r1" } : undefined),
+			},
+		};
+		expect(resolveHelperModelSpec(ctx, cfg)).toBe("role/r1");
+	});
+	test("falls back to session model, then default, then undefined", () => {
+		const base = {
+			models: {
+				current: () => ({ provider: "def", id: "d1" }),
+				resolve: () => undefined,
+			},
+		};
+		expect(resolveHelperModelSpec({ ...base, model: { provider: "sess", id: "s1" } }, cfg)).toBe("sess/s1");
+		expect(resolveHelperModelSpec({ ...base }, cfg)).toBe("def/d1");
+		expect(resolveHelperModelSpec({ models: { current: () => undefined } }, cfg)).toBeUndefined();
+	});
+});
+
+describe("Prompter fallback integration", () => {
+	test("unresolvable Prompter role falls back to ctx.model", async () => {
+		const agentDir = tmpRoot();
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			let seenArgs: string[] = [];
+			const ok = makeOkSpawn();
+			const capturing: SpawnImpl = (cmd, args, opts) => {
+				seenArgs = args;
+				return ok(cmd, args, opts);
+			};
+			const h = makeHarness(async () => "edited", capturing);
+			const rec = h.ctx as unknown as Record<string, unknown>;
+			rec.model = { provider: "session-p", id: "session-m" };
+			const modelsRec = h.ctx.models as unknown as Record<string, unknown>;
+			modelsRec.resolve = (s: string) => (s === "@prompter" ? undefined : { provider: "p", id: "m" });
+			await h.commands.get("better-prompt")?.("do it", h.ctx);
+			await h.runJob();
+			const modelIdx = seenArgs.indexOf("--model");
+			expect(seenArgs[modelIdx + 1]).toBe("session-p/session-m");
 		});
 	});
 });

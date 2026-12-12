@@ -6,7 +6,7 @@
 /better-prompt make the error messages clearer
 ```
 
-The helper runs read-only in a background subprocess (`omp -p`) on the session's active model (`ctx.model`, the model `/model` currently selects; config overrides it), in the same directory. It gets `read`, `glob`, `grep` and `find` only, reads the project, and opens the rewritten prompt in the editor for review. Ctrl+Q/Ctrl+Enter sends, Esc discards. Bare `/better-prompt` deepens the task already in progress in the conversation.
+The helper runs read-only in a background subprocess (`omp -p`) on the model assigned to the **Prompter** role (`@prompter`, set in `/models` or via `modelRoles` in config; falls back to the session's active model when the role is unset, and config `model` overrides both), in the same directory. It gets `read`, `glob`, `grep` and `find` only, reads the project, and opens the rewritten prompt in the editor for review. Ctrl+Q/Ctrl+Enter sends, Esc discards. Bare `/better-prompt` deepens the task already in progress in the conversation.
 
 While the helper runs, a `/btw`-style overlay window shows live progress: status, elapsed time, the helper model, and its stderr tail. Esc/q closes only that view — the run continues in the background and the review editor opens when the rewrite is ready.
 
@@ -28,7 +28,7 @@ Optional `better-prompt-config.json` in the omp agent dir (`$PI_CODING_AGENT_DIR
 }
 ```
 
-- `model`: helper model instead of the current session model (validated against the session's model registry).
+- `model`: helper model override, above the Prompter role (validated against the session's model registry).
 - `variant`: omp thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) passed as `--thinking`.
 - `timeout`: minutes, `1`–`1440`, default `20`. Enforced parent-side and by the child's own `--max-time`.
 
