@@ -20,6 +20,7 @@ import extensionFactory, {
 	type SpawnImpl,
 	type TranscriptMessage,
 	handleEditorInput,
+	HELPER_TEXT,
 	wrapLines,
 } from "./index";
 import guardFactory, { GUARD_NONCE_ENV, GUARD_ROOT_ENV, guardHelperToolCall } from "./guard";
@@ -1201,5 +1202,16 @@ describe("Prompter fallback integration", () => {
 			const modelIdx = seenArgs.indexOf("--model");
 			expect(seenArgs[modelIdx + 1]).toBe("session-p/session-m");
 		});
+	});
+});
+
+describe("HELPER_TEXT boundaries", () => {
+	test("rewrite-only contract: no solving, diagnosing, or deciding for the user", () => {
+		expect(HELPER_TEXT).toContain("Boundaries: rewrite, never solve");
+		expect(HELPER_TEXT).toContain("Never solve, diagnose, or design the fix yourself");
+		expect(HELPER_TEXT).toContain("Make no decisions I did not make");
+		expect(HELPER_TEXT).toContain("Treat the conversation as intent context only");
+		expect(HELPER_TEXT).toContain("you may not supply the evidence or the answers");
+		expect(HELPER_TEXT).toContain("reasoning that leaked in");
 	});
 });
