@@ -344,14 +344,21 @@ describe("createHelperRunner", () => {
 	});
 	test("chatgpt-web model loads sibling provider extension", async () => {
 		let args: string[] = [];
-		const runner = createHelperRunner((_cmd, childArgs) => {
-			args = childArgs;
-			return new FakeChild((c) => {
-				c.writeErr("better-prompt-guard:NONCE\n");
-				c.writeOut("REPLY");
-				c.finish(0);
-			});
-		});
+		const siblingDir = mkdtempSync(join(tmpdir(), "bp-sibling-"));
+		const siblingPath = join(siblingDir, "omp-chatgpt-web", "index.ts");
+		mkdirSync(join(siblingDir, "omp-chatgpt-web"), { recursive: true });
+		writeFileSync(siblingPath, "// stub sibling provider\n");
+		const runner = createHelperRunner(
+			(_cmd, childArgs) => {
+				args = childArgs;
+				return new FakeChild((c) => {
+					c.writeErr("better-prompt-guard:NONCE\n");
+					c.writeOut("REPLY");
+					c.finish(0);
+				});
+			},
+			siblingPath,
+		);
 		const r = await runner.runHelper({
 			...baseOpts,
 			modelSpec: "chatgpt-web/gpt-6-2-instant",

@@ -31,7 +31,10 @@ import {
 
 // `--no-extensions` hides extension-registered providers from the helper; load
 // the sibling ChatGPT Web provider explicitly when the Prompter uses it.
-const CHATGPT_WEB_EXTENSION = join(dirname(fileURLToPath(import.meta.url)), "..", "omp-chatgpt-web", "index.ts");
+// Resolved per run (not at module load) so tests can inject a path.
+function chatgptWebExtensionPath(): string {
+	return join(dirname(fileURLToPath(import.meta.url)), "..", "omp-chatgpt-web", "index.ts");
+}
 
 // ---------------------------------------------------------------------------
 // Shared little utilities
@@ -789,7 +792,10 @@ function firstStderrLine(stderr: string): string {
 	return "no stderr output";
 }
 
-export function createHelperRunner(spawnImpl: SpawnImpl = defaultSpawnImpl) {
+export function createHelperRunner(
+	spawnImpl: SpawnImpl = defaultSpawnImpl,
+	chatgptWebExtension: string = chatgptWebExtensionPath(),
+) {
 	async function runHelper(opts: HelperRunOptions): Promise<HelperRunResult> {
 		const timeoutMs = opts.timeoutMs ?? opts.timeoutMinutes * 60 * 1000;
 		const graceMs = opts.killGraceMs ?? 5_000;
@@ -805,8 +811,8 @@ export function createHelperRunner(spawnImpl: SpawnImpl = defaultSpawnImpl) {
 			"--max-time",
 			`${opts.timeoutMinutes}m`,
 			...(opts.guardPath ? ["--extension", opts.guardPath] : []),
-			...(opts.modelSpec.startsWith("chatgpt-web/") && existsSync(CHATGPT_WEB_EXTENSION)
-				? ["--extension", CHATGPT_WEB_EXTENSION]
+			...(opts.modelSpec.startsWith("chatgpt-web/") && existsSync(chatgptWebExtension)
+				? ["--extension", chatgptWebExtension]
 				: []),
 		];
 		const env = buildChildEnv({
