@@ -14,12 +14,24 @@
 //   `omp -p` accepts its prompt on stdin — used for task delivery.
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { open, unlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { GUARD_HANDSHAKE_PREFIX, GUARD_NONCE_ENV, GUARD_ROOT_ENV, HELPER_TOOLS, errnoCode } from "./guard.ts";
+import {
+	GUARD_HANDSHAKE_PREFIX,
+	GUARD_NONCE_ENV,
+	GUARD_ROOT_ENV,
+	GUARD_TOOL_RESULT_MAX_CHARS_ENV,
+	GUARD_TOOL_RESULT_TOTAL_CHARS_ENV,
+	HELPER_TOOLS,
+	errnoCode,
+} from "./guard.ts";
+
+// `--no-extensions` hides extension-registered providers from the helper; load
+// the sibling ChatGPT Web provider explicitly when the Prompter uses it.
+const CHATGPT_WEB_EXTENSION = join(dirname(fileURLToPath(import.meta.url)), "..", "omp-chatgpt-web", "index.ts");
 
 // ---------------------------------------------------------------------------
 // Shared little utilities
@@ -161,8 +173,52 @@ export interface TranscriptMessage {
 
 const TRANSCRIPT_MAX_CHARS = 120_000;
 const MESSAGE_MAX_CHARS = 8_000;
+const MAX_TRANSCRIPT_CHARS = 2_000_000;
+const MIN_TRANSCRIPT_CHARS = 8_000;
+const MAX_MESSAGE_MAX_CHARS = 64_000;
+const TRANSCRIPT_CHARS_PER_TOKEN = 3.8;
+const TOOL_RESULT_CHARS_PER_TOKEN = 3.5;
 const FILES_LINE_MAX_CHARS = 400;
 const FILES_PER_MESSAGE = 12;
+
+export interface TranscriptBudget {
+	readonly maxChars: number;
+	readonly messageMaxChars?: number;
+}
+
+export interface HelperContextBudget {
+	readonly transcriptMaxChars: number;
+	readonly messageMaxChars: number;
+	readonly toolResultMaxChars?: number;
+	readonly toolResultTotalChars?: number;
+}
+
+/**
+ * Keep the helper inside a model's working context: 45% of context for the
+ * transcript, 15% for tool results, and the rest for fixed prompts, output,
+ * and headroom. Unknown models retain the original 120k/8k transcript caps.
+ */
+export function helperContextBudget(meta: { contextWindow?: number } = {}): HelperContextBudget {
+	const contextWindow = meta.contextWindow;
+	if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+		return { transcriptMaxChars: TRANSCRIPT_MAX_CHARS, messageMaxChars: MESSAGE_MAX_CHARS };
+	}
+	const transcriptTokens = Math.max(2_000, Math.floor(contextWindow * 0.45));
+	const transcriptMaxChars = Math.max(
+		MIN_TRANSCRIPT_CHARS,
+		Math.min(MAX_TRANSCRIPT_CHARS, Math.floor(transcriptTokens * TRANSCRIPT_CHARS_PER_TOKEN)),
+	);
+	const messageMaxChars = Math.max(
+		MESSAGE_MAX_CHARS,
+		Math.min(MAX_MESSAGE_MAX_CHARS, Math.floor(transcriptMaxChars / 10)),
+	);
+	const toolResultTotalChars = Math.max(
+		4_000,
+		Math.floor(contextWindow * 0.15 * TOOL_RESULT_CHARS_PER_TOKEN),
+	);
+	const toolResultMaxChars = Math.max(2_000, Math.floor(toolResultTotalChars * 0.6));
+	return { transcriptMaxChars, messageMaxChars, toolResultMaxChars, toolResultTotalChars };
+}
 
 const HEADERS = {
 	user: "### User",
@@ -175,7 +231,13 @@ function filesLine(files: readonly string[]): string {
 	return line.length > FILES_LINE_MAX_CHARS ? `${line.slice(0, FILES_LINE_MAX_CHARS - 1)}…` : line;
 }
 
-export function buildTranscript(messages: readonly TranscriptMessage[], maxChars = TRANSCRIPT_MAX_CHARS): string {
+export function buildTranscript(
+	messages: readonly TranscriptMessage[],
+	budget: number | TranscriptBudget = TRANSCRIPT_MAX_CHARS,
+): string {
+	const maxChars = typeof budget === "number" ? budget : budget.maxChars;
+	const messageMaxChars =
+		typeof budget === "number" ? MESSAGE_MAX_CHARS : (budget.messageMaxChars ?? MESSAGE_MAX_CHARS);
 	const kept: string[] = [];
 	let total = 0;
 	let omitted = false;
@@ -187,7 +249,7 @@ export function buildTranscript(messages: readonly TranscriptMessage[], maxChars
 			? `${HEADERS[message.role]}\n${filesLine(message.files)}`
 			: HEADERS[message.role];
 		const prefix = text ? `${head}\n\n` : head;
-		const clipped = text.length > MESSAGE_MAX_CHARS ? `${text.slice(0, MESSAGE_MAX_CHARS)}…` : text;
+		const clipped = text.length > messageMaxChars ? `${text.slice(0, messageMaxChars)}…` : text;
 		const block = `${prefix}${clipped}`;
 		const separator = kept.length > 0 ? 2 : 0;
 		if (kept.length > 0) {
@@ -673,6 +735,8 @@ export interface HelperRunOptions {
 	readonly signal?: AbortSignal;
 	readonly guardNonce: string;
 	readonly guardPath?: string;
+	readonly toolResultMaxChars?: number;
+	readonly toolResultTotalChars?: number;
 	readonly onStderr?: (text: string) => void;
 }
 
@@ -741,10 +805,19 @@ export function createHelperRunner(spawnImpl: SpawnImpl = defaultSpawnImpl) {
 			"--max-time",
 			`${opts.timeoutMinutes}m`,
 			...(opts.guardPath ? ["--extension", opts.guardPath] : []),
+			...(opts.modelSpec.startsWith("chatgpt-web/") && existsSync(CHATGPT_WEB_EXTENSION)
+				? ["--extension", CHATGPT_WEB_EXTENSION]
+				: []),
 		];
 		const env = buildChildEnv({
 			[GUARD_NONCE_ENV]: opts.guardNonce,
 			[GUARD_ROOT_ENV]: opts.root,
+			...(opts.toolResultMaxChars !== undefined
+				? { [GUARD_TOOL_RESULT_MAX_CHARS_ENV]: String(opts.toolResultMaxChars) }
+				: {}),
+			...(opts.toolResultTotalChars !== undefined
+				? { [GUARD_TOOL_RESULT_TOTAL_CHARS_ENV]: String(opts.toolResultTotalChars) }
+				: {}),
 		});
 		const { promise, resolve } = Promise.withResolvers<HelperRunResult>();
 		let child: SpawnedChild;
@@ -1005,12 +1078,36 @@ function narrowCtx(raw: unknown): CtxLike {
 	return raw as unknown as CtxLike;
 }
 
-function modelSpecOf(model: unknown): string | undefined {
+function modelInfoOf(model: unknown): HelperModelResolution | undefined {
 	const m = recordOf(model);
 	if (!m) return undefined;
-	return typeof m.provider === "string" && typeof m.id === "string" && m.provider && m.id
-		? `${m.provider}/${m.id}`
-		: undefined;
+	const provider =
+		typeof m.provider === "string" && m.provider
+			? m.provider
+			: typeof m.providerID === "string" && m.providerID
+				? m.providerID
+				: undefined;
+	const id = typeof m.id === "string" ? m.id : undefined;
+	if (!provider || !id) return undefined;
+	const contextWindow =
+		typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
+			? m.contextWindow
+			: undefined;
+	const maxTokens =
+		typeof m.maxTokens === "number" && Number.isFinite(m.maxTokens) && m.maxTokens > 0
+			? m.maxTokens
+			: undefined;
+	return {
+		spec: `${provider}/${id}`,
+		...(contextWindow !== undefined ? { contextWindow } : {}),
+		...(maxTokens !== undefined ? { maxTokens } : {}),
+	};
+}
+
+export interface HelperModelResolution {
+	readonly spec: string;
+	readonly contextWindow?: number;
+	readonly maxTokens?: number;
 }
 
 export const PROMPTER_ROLE_ALIAS = "@prompter";
@@ -1019,30 +1116,39 @@ export const PROMPTER_ROLE_ALIAS = "@prompter";
  * Helper model resolution order: explicit config model → Prompter role
  * (`@prompter` via ctx.models.resolve) → session active model → default.
  */
-export function resolveHelperModelSpec(
+export function resolveHelperModel(
 	ctx: { model?: unknown; models?: ModelsLike },
 	config: HelperConfig,
-): string | undefined {
-	const tryResolve = (spec: string): string | undefined => {
+): HelperModelResolution | undefined {
+	const tryResolve = (spec: string): HelperModelResolution | undefined => {
 		if (typeof ctx.models?.resolve !== "function") return undefined;
 		try {
-			return modelSpecOf(ctx.models.resolve(spec));
+			return modelInfoOf(ctx.models.resolve(spec));
 		} catch {
 			return undefined;
 		}
 	};
 	if (config.model) {
 		const spec = `${config.model.providerID}/${config.model.id}`;
-		if (typeof ctx.models?.resolve !== "function") return spec;
+		if (typeof ctx.models?.resolve !== "function") return { spec };
 		return tryResolve(spec);
 	}
-	const roleSpec = tryResolve(PROMPTER_ROLE_ALIAS);
-	if (roleSpec) return roleSpec;
+	const role = tryResolve(PROMPTER_ROLE_ALIAS);
+	if (role) return role;
 	try {
-		return modelSpecOf(ctx.model) ?? modelSpecOf(ctx.models?.current());
+		const active = modelInfoOf(ctx.model);
+		if (active) return active;
+		return modelInfoOf(ctx.models?.current());
 	} catch {
 		return undefined;
 	}
+}
+
+export function resolveHelperModelSpec(
+	ctx: { model?: unknown; models?: ModelsLike },
+	config: HelperConfig,
+): string | undefined {
+	return resolveHelperModel(ctx, config)?.spec;
 }
 
 export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
@@ -1113,8 +1219,8 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 				notify(configFailure(error), "error");
 				return;
 			}
-			const modelSpec = resolveHelperModelSpec(ctx, config);
-			if (!modelSpec) {
+			const modelResolution = resolveHelperModel(ctx, config);
+			if (!modelResolution) {
 				notify(
 					config.model
 						? modelNotFoundFailure(`${config.model.providerID}/${config.model.id}`)
@@ -1123,7 +1229,8 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 				);
 				return;
 			}
-			const finalModelSpec = modelSpec;
+			const finalModelSpec = modelResolution.spec;
+			const contextBudget = helperContextBudget(modelResolution);
 			busy.set(sessionId, null);
 			let jobId: string;
 			try {
@@ -1133,7 +1240,10 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 					async (job) => {
 						let closeWidget: () => void = () => {};
 						try {
-							const transcript = buildTranscript(normalizeBranchEntries(ctx.sessionManager.getBranch()));
+							const transcript = buildTranscript(normalizeBranchEntries(ctx.sessionManager.getBranch()), {
+								maxChars: contextBudget.transcriptMaxChars,
+								messageMaxChars: contextBudget.messageMaxChars,
+							});
 							if (!promptText && !transcript) {
 								notify(MSG.noTask, "error");
 								return "";
@@ -1232,6 +1342,8 @@ export default function (pi: PiLike, deps?: { spawnImpl?: SpawnImpl }): void {
 									signal: job.signal,
 									guardNonce,
 									guardPath,
+									toolResultMaxChars: contextBudget.toolResultMaxChars,
+									toolResultTotalChars: contextBudget.toolResultTotalChars,
 									onStderr: (text) => {
 										for (const raw of text.split("\n")) {
 											const line = raw.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim();

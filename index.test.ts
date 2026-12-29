@@ -9,12 +9,14 @@ import extensionFactory, {
 	buildTranscript,
 	createHelperRunner,
 	hasDeepenableContent,
+	helperContextBudget,
 	helperConfigPath,
 	loadHelperConfig,
 	normalizeBranchEntries,
 	ParseError,
 	parseHelperConfig,
 	parseMarkedPrompt,
+	resolveHelperModel,
 	resolveHelperModelSpec,
 	writeReplySpill,
 	type SpawnImpl,
@@ -23,7 +25,13 @@ import extensionFactory, {
 	HELPER_TEXT,
 	wrapLines,
 } from "./index";
-import guardFactory, { GUARD_NONCE_ENV, GUARD_ROOT_ENV, guardHelperToolCall } from "./guard";
+import guardFactory, {
+	GUARD_NONCE_ENV,
+	GUARD_ROOT_ENV,
+	GUARD_TOOL_RESULT_MAX_CHARS_ENV,
+	GUARD_TOOL_RESULT_TOTAL_CHARS_ENV,
+	guardHelperToolCall,
+} from "./guard";
 
 function tmpRoot(): string {
 	return mkdtempSync(join(tmpdir(), "bp-test-"));
@@ -102,6 +110,25 @@ describe("buildTranscript", () => {
 		const out = buildTranscript([user("   "), { role: "user", text: "", files: ["a.ts"] }]);
 		expect(out).toContain("Files: a.ts");
 		expect(out).not.toContain("### User\n\n###");
+	});
+	test("custom message cap keeps more than 8k for larger models", () => {
+		const text = "a".repeat(9_000);
+		const out = buildTranscript([user(text)], { maxChars: 120_000, messageMaxChars: 20_000 });
+		expect(out).toContain(text);
+	});
+	test("known-context budgets scale with the model window; unknown keeps defaults", () => {
+		const small = helperContextBudget({ contextWindow: 41_000 });
+		expect(small.transcriptMaxChars).toBe(70_110);
+		expect(small.messageMaxChars).toBe(8_000);
+		expect(small.toolResultTotalChars).toBe(21_525);
+		expect(small.toolResultMaxChars).toBe(12_915);
+		const big = helperContextBudget({ contextWindow: 500_000 });
+		expect(big.transcriptMaxChars).toBe(855_000);
+		expect(big.messageMaxChars).toBe(64_000);
+		expect(big.toolResultTotalChars).toBe(262_500);
+		expect(big.toolResultMaxChars).toBe(157_500);
+		const unknown = helperContextBudget({});
+		expect(unknown).toEqual({ transcriptMaxChars: 120_000, messageMaxChars: 8_000 });
 	});
 });
 
@@ -314,6 +341,24 @@ describe("createHelperRunner", () => {
 		);
 		const r = await runner.runHelper({ ...baseOpts });
 		expect(r.kind).toBe("guard-missing");
+	});
+	test("chatgpt-web model loads sibling provider extension", async () => {
+		let args: string[] = [];
+		const runner = createHelperRunner((_cmd, childArgs) => {
+			args = childArgs;
+			return new FakeChild((c) => {
+				c.writeErr("better-prompt-guard:NONCE\n");
+				c.writeOut("REPLY");
+				c.finish(0);
+			});
+		});
+		const r = await runner.runHelper({
+			...baseOpts,
+			modelSpec: "chatgpt-web/gpt-6-2-instant",
+			guardPath: "/abs/guard.ts",
+		});
+		expect(r.kind).toBe("completed");
+		expect(args.some((arg, i) => arg === "--extension" && args[i + 1]?.endsWith("/omp-chatgpt-web/index.ts"))).toBe(true);
 	});
 	test("nonzero exit surfaces first stderr line", async () => {
 		const runner = createHelperRunner(
@@ -594,6 +639,60 @@ describe("guard factory", () => {
 			expect(input.hidden).toBe(false);
 		});
 	});
+	test("tool_result truncation respects per-result and total caps", async () => {
+		const root = tmpRoot();
+		await withEnv(
+			{
+				[GUARD_NONCE_ENV]: "GN",
+				[GUARD_ROOT_ENV]: root,
+				[GUARD_TOOL_RESULT_MAX_CHARS_ENV]: "2000",
+				[GUARD_TOOL_RESULT_TOTAL_CHARS_ENV]: "3000",
+			},
+			async () => {
+				const { pi, handlers } = makeGuardPi();
+				(guardFactory as unknown as (p: unknown) => void)(pi);
+				const toolResult = handlers.get("tool_result");
+				const first = toolResult?.(
+					{ content: [{ type: "text", text: `HEAD${"x".repeat(5_000)}TAIL` }] },
+					{},
+				) as { content?: Array<{ text?: string }> } | undefined;
+				const firstText = first?.content?.[0]?.text ?? "";
+				expect(firstText.length).toBeLessThanOrEqual(2_000);
+				expect(firstText).toContain("HEAD");
+				expect(firstText).toContain("TAIL");
+				expect(firstText).toContain("middle omitted");
+				const second = toolResult?.({ content: [{ type: "text", text: "y".repeat(5_000) }] }, {}) as
+					| { content?: Array<{ text?: string }> }
+					| undefined;
+				const secondText = second?.content?.[0]?.text ?? "";
+				expect(secondText.length).toBeLessThanOrEqual(3_000 - firstText.length);
+				const third = toolResult?.({ content: [{ type: "text", text: "z".repeat(5_000) }] }, {}) as
+					| { content?: Array<{ text?: string }> }
+					| undefined;
+				expect(third?.content?.[0]?.text).toContain("tool result omitted");
+			},
+		);
+	});
+	test("tool_result untouched when caps are unset", async () => {
+		const root = tmpRoot();
+		await withEnv(
+			{
+				[GUARD_NONCE_ENV]: "GN",
+				[GUARD_ROOT_ENV]: root,
+				[GUARD_TOOL_RESULT_MAX_CHARS_ENV]: undefined,
+				[GUARD_TOOL_RESULT_TOTAL_CHARS_ENV]: undefined,
+			},
+			async () => {
+				const { pi, handlers } = makeGuardPi();
+				(guardFactory as unknown as (p: unknown) => void)(pi);
+				const r = handlers.get("tool_result")?.(
+					{ content: [{ type: "text", text: "x".repeat(5_000) }] },
+					{},
+				);
+				expect(r).toBeUndefined();
+			},
+		);
+	});
 });
 
 // ---------- runner spawn contract / faults ----------
@@ -622,7 +721,14 @@ describe("runner spawn contract", () => {
 		process.env.BP_SENTINEL_SECRET = "leak-me-not";
 		try {
 			const runner = createHelperRunner(spawnImpl);
-			const r = await runner.runHelper({ ...baseOpts, thinkingLevel: "high", guardPath: "/abs/guard.ts", task: "THE TASK" });
+			const r = await runner.runHelper({
+				...baseOpts,
+				thinkingLevel: "high",
+				guardPath: "/abs/guard.ts",
+				toolResultMaxChars: 12_000,
+				toolResultTotalChars: 20_000,
+				task: "THE TASK",
+			});
 			expect(r.kind).toBe("completed");
 		} finally {
 			if (prev === undefined) delete process.env.BP_SENTINEL_SECRET;
@@ -637,6 +743,8 @@ describe("runner spawn contract", () => {
 		expect(seen.cwd).toBe("/tmp");
 		expect(seen.detached).toBe(true);
 		expect(seen.env?.[GUARD_NONCE_ENV]).toBe("NONCE");
+		expect(seen.env?.[GUARD_TOOL_RESULT_MAX_CHARS_ENV]).toBe("12000");
+		expect(seen.env?.[GUARD_TOOL_RESULT_TOTAL_CHARS_ENV]).toBe("20000");
 		expect(seen.env?.PATH).toBeTruthy();
 		expect(seen.env?.BP_SENTINEL_SECRET).toBeUndefined();
 		expect(stdinText).toContain("THE TASK");
@@ -1180,9 +1288,58 @@ describe("resolveHelperModelSpec", () => {
 		expect(resolveHelperModelSpec({ ...base }, cfg)).toBe("def/d1");
 		expect(resolveHelperModelSpec({ models: { current: () => undefined } }, cfg)).toBeUndefined();
 	});
+	test("resolveHelperModel preserves contextWindow and maxTokens for budgeting", () => {
+		const ctx = {
+			models: {
+				current: () => ({ provider: "def", id: "d1", contextWindow: 500_000, maxTokens: 128_000 }),
+				resolve: (spec: string) =>
+					spec === "@prompter"
+						? { provider: "chatgpt-web", id: "gpt-6-2-instant", contextWindow: 41_000, maxTokens: 16_384 }
+						: undefined,
+			},
+		};
+		expect(resolveHelperModel(ctx, cfg)).toEqual({
+			spec: "chatgpt-web/gpt-6-2-instant",
+			contextWindow: 41_000,
+			maxTokens: 16_384,
+		});
+	});
 });
 
 describe("Prompter fallback integration", () => {
+	test("resolved contextWindow caps transcript and passes tool-result budgets to guard", async () => {
+		const agentDir = tmpRoot();
+		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {
+			let seenEnv: Record<string, string> | undefined;
+			let stdinText = "";
+			const ok = makeOkSpawn();
+			const capturing: SpawnImpl = (cmd, args, opts) => {
+				seenEnv = opts.env;
+				const child = ok(cmd, args, opts);
+				child.stdin.on("data", (d: Buffer) => {
+					stdinText += String(d);
+				});
+				return child;
+			};
+			const h = makeHarness(async () => "edited", capturing);
+			const modelsRec = h.ctx.models as unknown as Record<string, unknown>;
+			modelsRec.resolve = (spec: string) =>
+				spec === "@prompter"
+					? { provider: "chatgpt-web", id: "gpt-6-2-instant", contextWindow: 41_000, maxTokens: 16_384 }
+					: undefined;
+			const messages = Array.from({ length: 500 }, (_, i) => ({
+				type: "message",
+				message: { role: "user", content: [{ type: "text", text: `${i}:${"x".repeat(1_000)}` }] },
+			}));
+			h.ctx.sessionManager.getBranch = () => messages;
+			await h.commands.get("better-prompt")?.("do it", h.ctx);
+			await h.runJob();
+			expect(stdinText.length).toBeGreaterThan(60_000);
+			expect(stdinText.length).toBeLessThan(80_000);
+			expect(seenEnv?.[GUARD_TOOL_RESULT_MAX_CHARS_ENV]).toBe("12915");
+			expect(seenEnv?.[GUARD_TOOL_RESULT_TOTAL_CHARS_ENV]).toBe("21525");
+		});
+	});
 	test("unresolvable Prompter role falls back to ctx.model", async () => {
 		const agentDir = tmpRoot();
 		await withEnv({ PI_CODING_AGENT_DIR: agentDir }, async () => {

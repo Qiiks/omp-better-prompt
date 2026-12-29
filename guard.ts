@@ -12,6 +12,8 @@ export const HELPER_TOOLS: ReadonlySet<string> = new Set(["read", "glob", "grep"
 
 export const GUARD_NONCE_ENV = "BETTER_PROMPT_GUARD_NONCE";
 export const GUARD_ROOT_ENV = "BETTER_PROMPT_ROOT";
+export const GUARD_TOOL_RESULT_MAX_CHARS_ENV = "BETTER_PROMPT_TOOL_RESULT_MAX_CHARS";
+export const GUARD_TOOL_RESULT_TOTAL_CHARS_ENV = "BETTER_PROMPT_TOOL_RESULT_TOTAL_CHARS";
 export const GUARD_HANDSHAKE_PREFIX = "better-prompt-guard:";
 export const SECRET_GREP_EXCLUSIONS: readonly string[] = [
 	"!.*",
@@ -298,10 +300,101 @@ interface GuardPi {
 	setActiveTools?: (names: string[]) => Promise<unknown> | unknown;
 }
 
+function positiveCharCap(raw: string | undefined): number | undefined {
+	if (!raw) return undefined;
+	const value = Number(raw);
+	return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+}
+
+export function truncateToolResultText(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	const marker = `\n\n[better-prompt: middle omitted to fit the helper context window (${text.length} chars); narrow the next read with a line range or grep.]\n\n`;
+	const keep = Math.max(0, maxChars - marker.length);
+	if (keep <= 0) return text.slice(0, Math.max(0, maxChars));
+	const headLen = Math.ceil(keep * 0.7);
+	const tailLen = keep - headLen;
+	const head = text.slice(0, headLen);
+	const tail = tailLen > 0 ? text.slice(text.length - tailLen) : "";
+	return `${head}${marker}${tail}`;
+}
+
+interface TextContentRecord {
+	readonly type: "text";
+	readonly text: string;
+	[key: string]: unknown;
+}
+
+function isTextContentRecord(value: unknown): value is TextContentRecord {
+	return (
+		value !== null &&
+		typeof value === "object" &&
+		"type" in value &&
+		value.type === "text" &&
+		"text" in value &&
+		typeof value.text === "string"
+	);
+}
+
+function toolResultTextBudget(
+	content: unknown,
+	perResultMax: number | undefined,
+	remainingTotal: number | undefined,
+): { content: unknown[] | undefined; used: number } {
+	if (!Array.isArray(content)) return { content: undefined, used: 0 };
+	let remaining = remainingTotal === undefined ? Number.POSITIVE_INFINITY : Math.max(0, remainingTotal);
+	let used = 0;
+	let changed = false;
+	let omitted = false;
+	const out: unknown[] = [];
+	for (const blockRaw of content) {
+		if (!isTextContentRecord(blockRaw)) {
+			out.push(blockRaw);
+			continue;
+		}
+		const allowed = Math.min(blockRaw.text.length, perResultMax ?? Number.POSITIVE_INFINITY, remaining);
+		if (allowed < blockRaw.text.length) {
+			changed = true;
+			omitted = true;
+			if (allowed > 0) {
+				const clipped = truncateToolResultText(blockRaw.text, allowed);
+				out.push({ ...blockRaw, text: clipped });
+				used += clipped.length;
+				remaining = Math.max(0, remaining - clipped.length);
+			}
+			continue;
+		}
+		out.push(blockRaw);
+		used += blockRaw.text.length;
+		remaining = Math.max(0, remaining - blockRaw.text.length);
+	}
+	if (omitted && out.length === 0) {
+		const note = "[better-prompt: tool result omitted to fit the helper context window; rewrite with facts already gathered or narrow the next read.]";
+		out.push({ type: "text", text: note });
+	}
+	return { content: changed ? out : undefined, used };
+}
+
 export default function (pi: GuardPi): void {
 	const nonce = process.env[GUARD_NONCE_ENV] ?? "";
 	if (!nonce) return;
 	const root = process.env[GUARD_ROOT_ENV] ?? "";
+	const toolResultMaxChars = positiveCharCap(process.env[GUARD_TOOL_RESULT_MAX_CHARS_ENV]);
+	const toolResultTotalChars = positiveCharCap(process.env[GUARD_TOOL_RESULT_TOTAL_CHARS_ENV]);
+	let usedToolResultChars = 0;
+
+	pi.on("tool_result", (event: unknown) => {
+		if (toolResultMaxChars === undefined && toolResultTotalChars === undefined) return undefined;
+		const remaining =
+			toolResultTotalChars === undefined
+				? undefined
+				: Math.max(0, toolResultTotalChars - usedToolResultChars);
+		const content =
+			event !== null && typeof event === "object" && "content" in event ? event.content : undefined;
+		const outcome = toolResultTextBudget(content, toolResultMaxChars, remaining);
+		usedToolResultChars += outcome.used;
+		if (!outcome.content) return undefined;
+		return { content: outcome.content };
+	});
 
 	pi.on("session_start", async () => {
 		try {
