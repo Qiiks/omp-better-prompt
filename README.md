@@ -14,7 +14,22 @@ While the helper runs, a `/btw`-style overlay window shows live progress: status
 
 ## Install
 
-Drop-in: this directory already lives at `~/.omp/agent/extensions/omp-better-prompt/`. Restart `omp` (or start a new session) and the commands register — no build step, no dependencies. To load it elsewhere, add the directory to the `extensions` list in `~/.omp/agent/config.yml`, or launch with `omp --extension ~/.omp/agent/extensions/omp-better-prompt/index.ts`.
+Requires [omp](https://github.com/can1357/oh-my-pi) (any recent version) and `bun` on PATH (omp uses bun to load TypeScript extensions). No npm dependencies, no build step.
+
+```bash
+git clone https://github.com/Qiiks/omp-better-prompt.git ~/.omp/agent/extensions/omp-better-prompt
+```
+
+Then restart omp (or start a new session) — `/better-prompt` and `/better-prompt-cancel` register automatically.
+
+Notes:
+
+- If your agent dir is not `~/.omp/agent` (custom `$PI_CODING_AGENT_DIR`), clone into `$PI_CODING_AGENT_DIR/extensions/omp-better-prompt` instead.
+- To load from a different location, add the path to the `extensions` list in `~/.omp/agent/config.yml`, or launch with `omp --extension ~/.omp/agent/extensions/omp-better-prompt/index.ts`.
+- The helper subprocess spawns `omp` from PATH, so `omp` must be on PATH (it normally is).
+- The helper runs on the model assigned to the **Prompter** role: set it in omp's model picker by assigning the `prompter` role, or add `prompter: <provider>/<model>` under `modelRoles` in `~/.omp/agent/config.yml`. Until assigned, it falls back to your session's active model.
+
+Updating: `git -C ~/.omp/agent/extensions/omp-better-prompt pull`, then restart omp.
 
 ## Configuration
 

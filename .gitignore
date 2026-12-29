@@ -1,0 +1,9 @@
+# Prevent accidental commits of local artifacts, secrets, and caches.
+node_modules/
+.bun/
+dist/
+*.log
+better-prompt-config.json
+.env
+.env.*
+!.env.example
